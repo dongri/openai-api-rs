@@ -1,3 +1,5 @@
+use bytes::Bytes;
+use futures_util::{Stream, TryStreamExt};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -12,6 +14,23 @@ pub struct DeletionStatus {
     pub id: String,
     pub object: String,
     pub deleted: bool,
+}
+
+/// Network chunks can end in the middle of a UTF-8 character. Hold its first bytes back until the
+/// next chunk completes it, so that every chunk can be decoded on its own.
+pub(crate) fn whole_characters<E>(
+    stream: impl Stream<Item = Result<Bytes, E>>,
+) -> impl Stream<Item = Result<Bytes, E>> {
+    let mut pending = Vec::new();
+    stream.map_ok(move |chunk| {
+        pending.extend_from_slice(&chunk);
+        let end = match std::str::from_utf8(&pending) {
+            // The input ends before the last character does
+            Err(error) if error.error_len().is_none() => error.valid_up_to(),
+            _ => pending.len(),
+        };
+        pending.drain(..end).collect()
+    })
 }
 
 #[macro_export]

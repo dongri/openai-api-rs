@@ -409,7 +409,7 @@ impl OpenAIClient {
 
         if response.status().is_success() {
             Ok(ChatCompletionStream {
-                response: Box::pin(response.bytes_stream()),
+                response: Box::pin(common::whole_characters(response.bytes_stream())),
                 buffer: String::new(),
                 first_chunk: true,
             })
@@ -930,7 +930,7 @@ impl OpenAIClient {
 
         if response.status().is_success() {
             Ok(ResponseStream {
-                response: Box::pin(response.bytes_stream()),
+                response: Box::pin(common::whole_characters(response.bytes_stream())),
                 buffer: String::new(),
                 first_chunk: true,
             })
@@ -1161,5 +1161,76 @@ impl OpenAIClient {
         }
 
         Ok(form)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v1::responses::responses_stream::ResponseStreamEvent;
+    use futures_util::StreamExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Answers one request with `body`, sent one byte per HTTP chunk.
+    async fn serve_byte_by_byte(body: &'static str) -> OpenAIClient {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 4096]).await.unwrap();
+            let mut response = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
+            for byte in body.bytes() {
+                response.extend([b"1\r\n".as_slice(), &[byte], b"\r\n"].concat());
+            }
+            response.extend(b"0\r\n\r\n");
+            socket.write_all(&response).await.unwrap();
+        });
+
+        OpenAIClient::builder()
+            .with_endpoint(format!("http://{addr}"))
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_chat_completion_stream_keeps_split_characters() {
+        let client =
+            serve_byte_by_byte("data: {\"choices\":[{\"delta\":{\"content\":\"café € 🦀\"}}]}\n\n")
+                .await;
+        let req = ChatCompletionStreamRequest::new("gpt-4o".to_string(), vec![]);
+
+        let items: Vec<_> = client
+            .chat_completion_stream(req)
+            .await
+            .unwrap()
+            .collect()
+            .await;
+
+        assert!(matches!(
+            items.as_slice(),
+            [ChatCompletionStreamResponse::Content(content)] if content == "café € 🦀"
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_response_stream_keeps_split_characters() {
+        let client = serve_byte_by_byte(
+            "event: response.output_text.delta\ndata: {\"delta\":\"café € 🦀\"}\n\n",
+        )
+        .await;
+        let req = CreateResponseStreamRequest::new();
+
+        let items: Vec<_> = client
+            .create_response_stream(req)
+            .await
+            .unwrap()
+            .collect()
+            .await;
+
+        assert!(matches!(
+            items.as_slice(),
+            [ResponseStreamResponse::Event(ResponseStreamEvent { data, .. })]
+                if data["delta"] == "café € 🦀"
+        ));
     }
 }
