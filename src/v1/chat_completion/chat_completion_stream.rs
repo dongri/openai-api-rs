@@ -196,13 +196,15 @@ where
                             .or_else(|| delta.get("reasoning_content"))
                             .and_then(|r| r.as_str())
                         {
-                            let output = reasoning.replace("\\n", "\n");
-                            return Some(ChatCompletionStreamResponse::Reasoning(output));
+                            return Some(ChatCompletionStreamResponse::Reasoning(
+                                reasoning.to_string(),
+                            ));
                         }
 
                         if let Some(content) = delta.get("content").and_then(|c| c.as_str()) {
-                            let output = content.replace("\\n", "\n");
-                            return Some(ChatCompletionStreamResponse::Content(output));
+                            return Some(ChatCompletionStreamResponse::Content(
+                                content.to_string(),
+                            ));
                         }
                     }
                 }
@@ -409,6 +411,26 @@ mod tests {
                 assert_eq!(reasoning, "step 1");
             }
             _ => panic!("Expected reasoning delta"),
+        }
+    }
+
+    #[test]
+    fn test_stream_keeps_backslash_n_in_code() {
+        let code = r#"println!("a\nb");"#.to_string() + "\n";
+        for (field, is_reasoning) in [("content", false), ("reasoning", true)] {
+            let event = json!({ "choices": [{ "delta": { field: code } }] });
+            let mut stream = ChatCompletionStream {
+                response: futures_util::stream::empty(),
+                buffer: format!("data: {event}\n\n"),
+                first_chunk: false,
+            };
+
+            let text = match stream.next_response_from_buffer() {
+                Some(ChatCompletionStreamResponse::Reasoning(text)) if is_reasoning => text,
+                Some(ChatCompletionStreamResponse::Content(text)) if !is_reasoning => text,
+                other => panic!("Unexpected response: {other:?}"),
+            };
+            assert_eq!(text, code);
         }
     }
 
